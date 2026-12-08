@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Text Encryptor</title>
+  <style>
+    body {
+      max-width: 680px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    label { display: block; margin-top: 1rem; }
+    textarea, input {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 0.65rem;
+      font: inherit;
+    }
+    textarea { min-height: 8rem; }
+    button { margin: 1rem 0.5rem 0 0; padding: 0.6rem 0.9rem; }
+    #status { min-height: 1.5em; }
+  </style>
+</head>
+<body>
+  <h1>Text Encryptor</h1>
+
+  <label for="input">Text or encrypted text</label>
+  <textarea id="input" placeholder="Enter or paste text here"></textarea>
+
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="new-password">
+
+  <div>
+    <button id="encrypt">Encrypt and copy</button>
+    <button id="decrypt">Decrypt</button>
+    <button id="copy">Copy result</button>
+  </div>
+
+  <label for="output">Result</label>
+  <textarea id="output" readonly></textarea>
+  <p id="status" role="status"></p>
+
+  <script>
+    const input = document.querySelector("#input");
+    const password = document.querySelector("#password");
+    const output = document.querySelector("#output");
+    const status = document.querySelector("#status");
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    function toBase64Url(bytes) {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    }
+
+    function fromBase64Url(value) {
+      const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
+      const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+      const binary = atob(padded);
+      return Uint8Array.from(binary, char => char.charCodeAt(0));
+    }
+
+    async function deriveKey(passphrase, salt) {
+      const material = await crypto.subtle.importKey(
+        "raw", encoder.encode(passphrase), "PBKDF2", false, ["deriveKey"]
+      );
+      return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations: 600000, hash: "SHA-256" },
+        material,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    document.querySelector("#encrypt").addEventListener("click", async () => {
+      try {
+        if (!password.value) throw new Error("Enter a password.");
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const key = await deriveKey(password.value, salt);
+        const encrypted = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv }, key, encoder.encode(input.value)
+        );
+
+        // Format: version.salt.iv.ciphertext
+        output.value = [
+          "v1",
+          toBase64Url(salt),
+          toBase64Url(iv),
+          toBase64Url(new Uint8Array(encrypted))
+        ].join(".");
+
+        await navigator.clipboard.writeText(output.value);
+        status.textContent = "Encrypted text copied to clipboard.";
+      } catch (error) {
+        status.textContent = error.message || "Encryption failed.";
+      }
+    });
+
+    document.querySelector("#decrypt").addEventListener("click", async () => {
+      try {
+        if (!password.value) throw new Error("Enter a password.");
+        const parts = input.value.trim().split(".");
+        if (parts.length !== 4 || parts[0] !== "v1") {
+          throw new Error("Unrecognized encrypted-text format.");
+        }
+
+        const salt = fromBase64Url(parts[1]);
+        const iv = fromBase64Url(parts[2]);
+        const ciphertext = fromBase64Url(parts[3]);
+        const key = await deriveKey(password.value, salt);
+        const plaintext = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv }, key, ciphertext
+        );
+
+        output.value = decoder.decode(plaintext);
+        status.textContent = "Decryption successful.";
+      } catch {
+        output.value = "";
+        status.textContent = "Decryption failed. Check the encrypted text and password.";
+      }
+    });
+
+    document.querySelector("#copy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(output.value);
+        status.textContent = "Result copied to clipboard.";
+      } catch {
+        status.textContent = "Could not access the clipboard. Copy the result manually.";
+      }
+    });
+  </script>
+</body>
+</html>
