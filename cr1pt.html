@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Password-protected text</title>
+  <style>
+    body {
+      max-width: 720px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      font: 16px system-ui, sans-serif;
+    }
+    textarea, input, button {
+      box-sizing: border-box;
+      width: 100%;
+      margin: .4rem 0 1rem;
+    }
+    textarea { min-height: 9rem; }
+    input, button { padding: .65rem; }
+    #status { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>Password-protected text</h1>
+  <p>Text is gzip-compressed, then AES-GCM-encrypted in your browser.</p>
+
+  <label for="text">Text to protect or decrypted text</label>
+  <textarea id="text"></textarea>
+
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="new-password">
+
+  <button id="make">Create protected URL</button>
+
+  <label for="result">Protected URL</label>
+  <textarea id="result" readonly></textarea>
+
+  <p id="status" role="status"></p>
+
+  <script>
+    "use strict";
+
+    const textBox = document.querySelector("#text");
+    const passwordBox = document.querySelector("#password");
+    const resultBox = document.querySelector("#result");
+    const statusBox = document.querySelector("#status");
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    function base64url(bytes) {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+    }
+
+    function unbase64url(value) {
+      const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+      const binary = atob(padded);
+      return Uint8Array.from(binary, ch => ch.charCodeAt(0));
+    }
+
+    async function gzip(bytes) {
+      const stream = new Blob([bytes]).stream()
+        .pipeThrough(new CompressionStream("gzip"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function gunzip(bytes) {
+      const stream = new Blob([bytes]).stream()
+        .pipeThrough(new DecompressionStream("gzip"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function deriveKey(password, salt) {
+      const material = await crypto.subtle.importKey(
+        "raw",
+        encoder.encode(password),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+
+      return crypto.subtle.deriveKey(
+        {
+          name: "PBKDF2",
+          salt,
+          iterations: 600000,
+          hash: "SHA-256"
+        },
+        material,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    async function decryptPayload(password) {
+      const payload = unbase64url(location.hash.slice(1));
+
+      // Format: version byte (1), 16-byte salt, 12-byte IV, ciphertext.
+      if (payload.length < 30 || payload[0] !== 1) {
+        throw new Error("This URL does not contain a recognized encrypted payload.");
+      }
+
+      const salt = payload.slice(1, 17);
+      const iv = payload.slice(17, 29);
+      const ciphertext = payload.slice(29);
+      const key = await deriveKey(password, salt);
+
+      const compressed = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv },
+          key,
+          ciphertext
+        )
+      );
+
+      return decoder.decode(await gunzip(compressed));
+    }
+
+    document.querySelector("#make").addEventListener("click", async () => {
+      try {
+        if (location.protocol !== "https:") {
+          throw new Error("Host this page on HTTPS before creating shareable URLs.");
+        }
+        if (!passwordBox.value) {
+          throw new Error("Enter a password.");
+        }
+
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const key = await deriveKey(passwordBox.value, salt);
+        const compressed = await gzip(encoder.encode(textBox.value));
+
+        const ciphertext = new Uint8Array(
+          await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv },
+            key,
+            compressed
+          )
+        );
+
+        const payload = new Uint8Array(29 + ciphertext.length);
+        payload[0] = 1;
+        payload.set(salt, 1);
+        payload.set(iv, 17);
+        payload.set(ciphertext, 29);
+
+        // Keep this hosted page's URL and put the encrypted payload after #.
+        const url = new URL(location.href);
+        url.hash = base64url(payload);
+
+        resultBox.value = url.href;
+        statusBox.textContent =
+          "Protected URL created. Opening it on this HTTPS page will prompt for the password.";
+      } catch (error) {
+        statusBox.textContent = error.message || "Could not create the URL.";
+      }
+    });
+
+    async function openEncryptedLink() {
+      if (!location.hash || location.hash.length < 2) return;
+
+      const password = prompt("Enter the password to decrypt this text:");
+      if (password === null) {
+        statusBox.textContent = "Decryption cancelled.";
+        return;
+      }
+
+      try {
+        textBox.value = await decryptPayload(password);
+        passwordBox.value = "";
+        statusBox.textContent = "Text decrypted in your browser.";
+      } catch {
+        statusBox.textContent = "Could not decrypt. Check the password and URL.";
+      }
+    }
+
+    openEncryptedLink();
+  </script>
+</body>
+</html>
